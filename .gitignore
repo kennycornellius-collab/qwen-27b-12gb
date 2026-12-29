@@ -1,0 +1,15 @@
+# created by setup.bat
+venv/
+downloads/
+src/
+src.tmp/
+build_full/
+bin/
+# model files (10-22 GB each)
+models/
+# your own runs
+logs/
+data/
+__pycache__/
+# local working log
+progress.md

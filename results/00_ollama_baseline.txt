@@ -1,0 +1,20 @@
+== qwen-card-nothink:latest
+code: prompt 40 @ 44.0 t/s | gen 300 @ 21.98 t/s | load 25.0s
+prose: prompt 29 @ 128.8 t/s | gen 300 @ 21.94 t/s | load 0.0s
+long: prompt 2056 @ 534.7 t/s | gen 300 @ 21.61 t/s | load 0.0s
+NAME                        ID              SIZE     PROCESSOR    CONTEXT    RUNNER      UNTIL              
+qwen-card-nothink:latest    8baa9856afd6    10 GB    100% GPU     8192       llamacpp    4 minutes from now    
+
+memory.used [MiB], memory.total [MiB], power.draw [W]
+11443 MiB, 12288 MiB, 169.65 W
+
+== qwen:latest
+code: prompt 40 @ 48.0 t/s | gen 300 @ 21.81 t/s | load 22.9s
+prose: prompt 29 @ 127.2 t/s | gen 300 @ 21.73 t/s | load 0.0s
+long: prompt 2056 @ 533.0 t/s | gen 300 @ 21.50 t/s | load 0.0s
+NAME           ID              SIZE     PROCESSOR    CONTEXT    RUNNER      UNTIL              
+qwen:latest    219fc6e7b510    10 GB    100% GPU     4096       llamacpp    4 minutes from now    
+
+memory.used [MiB], memory.total [MiB], power.draw [W]
+11183 MiB, 12288 MiB, 169.75 W
+

@@ -1,0 +1,716 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -20,6 +20,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -1283,6 +1284,8 @@
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    struct ggml_sched_stream * stream; // overlapped weight streaming, see ggml_sched_stream_begin
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -1383,6 +1386,25 @@
+ #define GET_CAUSE(node) ""
+ #endif
+ 
++#define GGML_SCHED_STREAM_UNSET ((void *) (uintptr_t) 64)
++
++static int ggml_sched_stream_slots() {
++    static const int n = []() { const char * e = getenv("GGML_SCHED_STREAM_SLOTS"); return e ? atoi(e) : 0; }();
++    return n;
++}
++
++static bool ggml_sched_keep_on_cpu(const struct ggml_tensor * w) {
++    static const std::unordered_set<std::string> names = []() {
++        std::unordered_set<std::string> r;
++        const char * e = getenv("GGML_SCHED_KEEP_CPU");
++        std::string cur;
++        for (; e && *e; e++) { if (*e == ',') { r.insert(cur); cur.clear(); } else { cur += *e; } }
++        if (!cur.empty()) { r.insert(cur); }
++        return r;
++    }();
++    return !names.empty() && names.count(w->name) > 0;
++}
++
+ // returns the backend that should be used for the node based on the current locations
+ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+     // assign pre-allocated nodes to their backend
+@@ -1433,7 +1455,7 @@
+             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+                 // check if a backend with higher prio wants to offload the op
+-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
++                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer) && !ggml_sched_keep_on_cpu(src)) {
+                     for (int b = 0; b < src_backend_id; b++) {
+                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                             SET_CAUSE(tensor, "1.off");
+@@ -1886,6 +1908,9 @@
+                                 ggml_set_input(tensor_copy);
+                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                             }
++                            if (is_split_host_copy && src->ne[2] == 1 && !sched->callback_eval && ggml_sched_stream_slots() >= 2) {
++                                tensor_copy->data = GGML_SCHED_STREAM_UNSET; // set in ggml_sched_stream_acquire
++                            }
+                             tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
+                             SET_CAUSE(tensor_copy, "4.cpy");
+                         }
+@@ -2373,12 +2398,164 @@
+     }
+ }
+ 
++// ---- overlapped weight streaming ----
++// Host weights used by GPU splits are uploaded ahead of time by a second backend instance (its own stream/queue)
++// into a ring of K device slots, while the main backend is still computing the earlier splits.
++// The i-th streamed weight of a pass always uses slot i%K, so the addresses are stable between passes.
++// After the last use of a slot in a pass it is refilled with the first weight that needs it in the next pass.
++struct ggml_sched_stream_use { int split_id; int input_id; struct ggml_tensor * w; };
++struct ggml_sched_stream {
++    int n_slots = 0;
++    int backend_id = -1;
++    size_t slot_size = 0;
++    ggml_backend_t copy_backend = NULL;
++    ggml_backend_buffer_t buf = NULL;
++    std::vector<const void *> content;
++    std::vector<ggml_backend_event_t> ready, idle;
++    std::vector<ggml_sched_stream_use> uses;
++    size_t cursor = 0;
++    bool active = false;
++    bool failed = false;
++};
++
++static void ggml_sched_stream_release(struct ggml_sched_stream * st) {
++    if (st->copy_backend) { ggml_backend_synchronize(st->copy_backend); }
++    for (auto * e : st->ready) { ggml_backend_event_free(e); }
++    for (auto * e : st->idle)  { ggml_backend_event_free(e); }
++    st->ready.clear(); st->idle.clear(); st->content.clear();
++    ggml_backend_buffer_free(st->buf); st->buf = NULL; st->slot_size = 0;
++}
++
++static void ggml_sched_stream_begin(ggml_backend_sched_t sched) {
++    if (sched->stream == NULL) {
++        sched->stream = new ggml_sched_stream;
++        const char * env = getenv("GGML_SCHED_STREAM_SLOTS");
++        sched->stream->n_slots = env ? atoi(env) : 0;
++    }
++    struct ggml_sched_stream * st = sched->stream;
++    st->active = false;
++    st->uses.clear();
++    st->cursor = 0;
++    if (st->n_slots < 2 || st->failed || sched->n_copies > 1 || sched->callback_eval) {
++        return;
++    }
++    size_t max_size = 0;
++    int bid = -1;
++    for (int i = 0; i < sched->n_splits; i++) {
++        struct ggml_backend_sched_split * split = &sched->splits[i];
++        int in_split = 0;
++        for (int j = 0; j < split->n_inputs; j++) {
++            struct ggml_tensor * w = split->inputs[j].tensor;
++            if (!ggml_backend_sched_is_host_weight(w) || !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[j])) {
++                continue;
++            }
++            if (w->ne[2] > 1) { return; } // experts are handled by the copy callback
++            if (bid == -1) { bid = split->backend_id; }
++            if (bid != split->backend_id || ++in_split > st->n_slots) { return; }
++            max_size = std::max(max_size, ggml_backend_buft_get_alloc_size(sched->bufts[bid], w));
++            st->uses.push_back({ i, j, w });
++        }
++    }
++    if (st->uses.empty()) {
++        return;
++    }
++    ggml_backend_t backend = sched->backends[bid];
++    if (!backend->iface.set_tensor_async || !backend->iface.event_record || !backend->iface.event_wait) {
++        return;
++    }
++    const size_t align = ggml_backend_buft_get_alignment(sched->bufts[bid]);
++    max_size = GGML_PAD(max_size, align);
++    if (st->buf == NULL || st->backend_id != bid || max_size > st->slot_size) {
++        ggml_backend_synchronize(backend);
++        ggml_sched_stream_release(st);
++        if (st->copy_backend == NULL || st->backend_id != bid) {
++            ggml_backend_free(st->copy_backend);
++            st->copy_backend = ggml_backend_dev_init(ggml_backend_get_device(backend), NULL);
++        }
++        st->backend_id = bid;
++        st->buf = st->copy_backend ? ggml_backend_buft_alloc_buffer(sched->bufts[bid], max_size * st->n_slots) : NULL;
++        if (st->buf == NULL) {
++            GGML_LOG_WARN("%s: could not allocate the streaming slots, disabled\n", __func__);
++            st->failed = true;
++            return;
++        }
++        st->slot_size = max_size;
++        for (int k = 0; k < st->n_slots; k++) {
++            st->ready.push_back(ggml_backend_event_new(backend->device));
++            st->idle.push_back(ggml_backend_event_new(backend->device));
++            st->content.push_back(NULL);
++            if (st->ready[k] == NULL || st->idle[k] == NULL) { st->failed = true; return; }
++            ggml_backend_event_record(st->idle[k], backend);
++        }
++        size_t total = 0;
++        for (auto & u : st->uses) { total += ggml_nbytes(u.w); }
++        GGML_LOG_WARN("%s: streaming %zu weights (%.0f MiB per pass) through %d slots of %.1f MiB\n", __func__,
++            st->uses.size(), total/1048576.0, st->n_slots, max_size/1048576.0);
++    }
++    st->active = true;
++}
++
++// queue the upload of the i-th weight in its slot, after the last use of the slot
++static void ggml_sched_stream_upload(struct ggml_sched_stream * st, size_t i) {
++    struct ggml_tensor * w = st->uses[i].w;
++    const int k = i % st->n_slots;
++    if (st->content[k] == w->data) {
++        return;
++    }
++    struct ggml_tensor dst = *w;
++    dst.view_src  = NULL;
++    dst.view_offs = 0;
++    dst.buffer = st->buf;
++    dst.data   = (char *) ggml_backend_buffer_get_base(st->buf) + k * st->slot_size;
++    ggml_backend_event_wait(st->copy_backend, st->idle[k]);
++    static const bool fake = getenv("GGML_SCHED_STREAM_FAKE") != NULL; // timing experiment only: skip the copies, the output is garbage
++    if (!fake) {
++        ggml_backend_tensor_set_async(st->copy_backend, &dst, w->data, 0, ggml_nbytes(w));
++    }
++    ggml_backend_event_record(st->ready[k], st->copy_backend);
++    st->content[k] = w->data;
++}
++
++// before the split computes: point its weight inputs to the slots and make the split wait for the uploads
++static void ggml_sched_stream_acquire(ggml_backend_sched_t sched, int split_id) {
++    struct ggml_sched_stream * st = sched->stream;
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    for (size_t i = st->cursor; i < st->uses.size() && st->uses[i].split_id == split_id; i++) {
++        const int k = i % st->n_slots;
++        ggml_sched_stream_upload(st, i);
++        struct ggml_tensor * cpy = ggml_backend_sched_split_input_copy(sched, split, st->uses[i].input_id);
++        cpy->buffer = st->buf;
++        cpy->data   = (char *) ggml_backend_buffer_get_base(st->buf) + k * st->slot_size;
++        ggml_backend_event_wait(sched->backends[split->backend_id], st->ready[k]);
++    }
++}
++
++// after the split is queued: its slots can be refilled once it is done
++static void ggml_sched_stream_advance(ggml_backend_sched_t sched, int split_id) {
++    struct ggml_sched_stream * st = sched->stream;
++    ggml_backend_t backend = sched->backends[sched->splits[split_id].backend_id];
++    const size_t n = st->uses.size();
++    while (st->cursor < n && st->uses[st->cursor].split_id == split_id) {
++        const size_t i = st->cursor++;
++        const int k = i % st->n_slots;
++        ggml_backend_event_record(st->idle[k], backend);
++        ggml_sched_stream_upload(st, i + st->n_slots < n ? i + st->n_slots : (size_t) k);
++    }
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
+ 
++    ggml_sched_stream_begin(sched);
++    const bool streaming = sched->stream->active;
++    GGML_ASSERT((streaming || sched->stream->uses.empty() || ggml_sched_stream_slots() < 2) && "weight streaming could not start (not enough VRAM for the slots?)");
++    if (streaming) {
++        for (int k = 0; k < std::min<int>(sched->stream->n_slots, sched->stream->uses.size()); k++) { ggml_sched_stream_upload(sched->stream, k); }
++    }
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+@@ -2410,9 +2587,12 @@
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++        if (streaming) {
++            ggml_sched_stream_acquire(sched, split_id);
++        }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++            if (!streaming && ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, input_id);
+             }
+         }
+@@ -2456,6 +2636,10 @@
+             }
+         }
+ 
++        if (streaming) {
++            ggml_sched_stream_advance(sched, split_id);
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+@@ -2604,6 +2788,11 @@
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+     }
++    if (sched->stream) {
++        ggml_sched_stream_release(sched->stream);
++        ggml_backend_free(sched->stream->copy_backend);
++        delete sched->stream;
++    }
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2369,6 +2369,11 @@
+     cparams.op_offload        = !params.no_op_offload;
+     cparams.swa_full          = params.swa_full;
+     cparams.kv_unified        = params.kv_unified;
++    if (common_speculative_fork_threshold() > 0.0f) {
++        cparams.n_seq_max *= 2;
++        cparams.kv_unified = true;
++        if (cparams.n_outputs_max > 0) { cparams.n_outputs_max *= 2; }
++    }
+ 
+     cparams.type_k   = params.cache_type_k;
+     cparams.type_v   = params.cache_type_v;
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "sampling.h"
+ 
+ #include "common.h"
+@@ -768,6 +770,15 @@
+     return 0.0f;
+ }
+ 
++static void spec_log(size_t depth, bool accepted, const std::vector<llama_token_data> & q, llama_token id) {
++    static FILE * f = []() { const char * e = getenv("LLAMA_SPEC_LOG"); return e ? fopen(e, "a") : (FILE *) nullptr; }();
++    if (!f) { return; }
++    int rank = -1; float top = 0.0f, qi = 0.0f;
++    for (const auto & t : q) { top = std::max(top, t.p); if (t.id == id) { qi = t.p; } }
++    if (qi > 0.0f) { rank = 0; for (const auto & t : q) { rank += t.p > qi; } }
++    fprintf(f, "%d %d %d %.4f %.4f\n", (int) depth, (int) accepted, rank, top, qi); fflush(f);
++}
++
+ // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
+ // Preserves the target distribution exactly, and accepts more often than matching does when the
+ // draft samples instead of taking its argmax.
+@@ -833,6 +844,7 @@
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
++            spec_log(i, true, q, draft[i]);
+             continue;
+         }
+ 
+@@ -862,6 +874,7 @@
+ 
+         common_sampler_accept(gsmpl, id, true);
+         result.push_back(id);
++        spec_log(i, false, q, id);
+ 
+         break;
+     }
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1983,6 +1983,11 @@
+     }
+ };
+ 
++float common_speculative_fork_threshold() {
++    static const float t = []() { const char * e = getenv("LLAMA_SPEC_FORK"); return e ? (float) atof(e) : 0.0f; }();
++    return t;
++}
++
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -2381,8 +2386,10 @@
+             // whole prefix at the next head. dropped sequences are simply not re-added.
+             batch.clear();
+ 
++            llama_seq_id forked = -1; // branch created in this step, it is sampled from the next step on
++
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                if (!drafting[seq_id]) {
++                if (!drafting[seq_id] || seq_id == forked) {
+                     continue;
+                 }
+ 
+@@ -2415,6 +2422,39 @@
+                 auto & dp = dparams.at(seq_id);
+                 auto & result = *dp.result;
+ 
++                llama_token id_fork = LLAMA_TOKEN_NULL;
++                if (dp.fork_seq >= 0 && *dp.fork_depth < 0 && !chain_heads && !is_mem_shared && cur_p->data[0].p < common_speculative_fork_threshold()) {
++                    float p_best = 0.0f;
++                    for (size_t k = 0; k < cur_p->size; ++k) {
++                        if (cur_p->data[k].id != id && cur_p->data[k].p > p_best) {
++                            p_best  = cur_p->data[k].p;
++                            id_fork = cur_p->data[k].id;
++                        }
++                    }
++                }
++                if (id_fork != LLAMA_TOKEN_NULL) {
++                    *dp.fork_depth  = (int32_t) result.size();
++                    *dp.fork_result = result;
++                    dp.fork_result->push_back(id_fork);
++                    if ((int) dp.fork_result->size() < params.n_max) {
++                        forked = dp.fork_seq;
++                        auto * mem_dft = llama_get_memory(ctx_dft);
++                        llama_memory_seq_rm(mem_dft, forked, -1, -1);
++                        llama_memory_seq_cp(mem_dft, seq_id, forked, -1, -1);
++                        auto & df = dparams.at(forked);
++                        df = dp;
++                        df.result   = dp.fork_result;
++                        df.result_q = nullptr;
++                        df.fork_seq = -1;
++                        common_sampler_reset(smpls[forked].get());
++                        drafting[forked] = true;
++                        n_drafting++;
++                        const int32_t idx = batch.add(id_fork, dp.pos0 + i + 1, forked, true);
++                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
++                        i_last[forked] = idx;
++                    }
++                }
++
+                 result.push_back(id);
+ 
+                 if (dp.result_q) {
+@@ -3695,6 +3735,9 @@
+ 
+                     // remember which implementation was used
+                     spec->impl_last[seq_id] = impl.get();
++                    if (dp.fork_seq >= 0) {
++                        spec->impl_last[dp.fork_seq] = impl.get();
++                    }
+ 
+                     impl->n_gen_drafts++;
+                     impl->n_gen_tokens += result.size();
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -79,8 +79,16 @@
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // backup branch (draft-mtp only): drafted from the runner-up token at position fork_depth, see common_speculative_fork_threshold
++    llama_seq_id   fork_seq    = -1;
++    llama_tokens * fork_result = nullptr;
++    int32_t      * fork_depth  = nullptr;
+ };
+ 
++// LLAMA_SPEC_FORK, 0 = disabled
++float common_speculative_fork_threshold();
++
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+ 
+ // optionally call once at the beginning of a new generation
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -17,6 +17,12 @@
+ // llama_memory_recurrent
+ //
+ 
++bool llama_rs_share_state(uint32_t mem_size, bool rs_replay) {
++    static const bool fork = []() { const char * e = getenv("LLAMA_SPEC_FORK"); return e && atof(e) > 0.0; }();
++    static const bool off  = getenv("LLAMA_SPEC_FORK_NOSHARE") != nullptr;
++    return fork && !off && rs_replay && mem_size == 2;
++}
++
+ llama_memory_recurrent::llama_memory_recurrent(
+         const llama_model & model,
+                  bool   no_alloc,
+@@ -114,7 +120,7 @@
+ 
+         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
+         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
+-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
++        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), llama_rs_share_state(mem_size, this->rs_replay) ? 1 : n_rows);
+         ggml_format_name(r, "cache_r_l%d", i);
+         ggml_format_name(s, "cache_s_l%d", i);
+         r_l[i] = r;
+@@ -1048,7 +1054,7 @@
+             for (const auto & range : cell_ranges) {
+                 const size_t range_size = range.second - range.first;
+                 const size_t buf_size = range_size * s_size_row;
+-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
++                io.write_tensor(s_l[il], (llama_rs_share_state(size, rs_replay) ? 0 : range.first) * s_size_row, buf_size);
+             }
+         }
+     } else {
+@@ -1304,7 +1310,7 @@
+ 
+             if (cell_count) {
+                 // Read and set the values for the whole cell range
+-                io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
++                io.read_tensor(s_l[il], (llama_rs_share_state(size, rs_replay) ? 0 : head) * s_size_row, cell_count * s_size_row);
+             }
+         }
+     } else {
+@@ -1398,7 +1404,7 @@
+ 
+         if (s_l[il] != nullptr) {
+             const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+-            ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
++            ggml_backend_tensor_memset(s_l[il], 0, (llama_rs_share_state(size, rs_replay) ? 0 : cell_head) * s_size_row, (llama_rs_share_state(size, rs_replay) ? 1 : cell_count) * s_size_row);
+         }
+ 
+         if (p_l[il] != nullptr) {
+@@ -1447,6 +1453,20 @@
+ 
+     mem->find_slot(ubatches[i_next]);
+ 
++    // shared state row: a new sequence starts from zero, there is no spare row to clear in the graph
++    // two sequences can share it only while both replay the same accepted tokens and keep theirs pending
++    GGML_ASSERT(!llama_rs_share_state(mem->size, mem->rs_replay) || ubatches[i_next].n_seqs == 1 || ubatches[i_next].n_seq_tokens <= mem->n_rs_seq + 1);
++    if (llama_rs_share_state(mem->size, mem->rs_replay) && mem->rs_z >= 0) {
++        for (uint32_t c = mem->head; c < mem->head + mem->n; ++c) {
++            if (mem->cells[c].src0 == mem->rs_z) {
++                for (auto * t : mem->s_l) {
++                    if (t) { ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t)); }
++                }
++                break;
++            }
++        }
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -14,6 +14,9 @@
+ 
+ // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
+ //       see the implementation of llama_kv_cache_context_i for an example how to do it
++// see scripts/patch_share.py: both sequences of a slot (main and backup branch) use row 0 of the state tensors
++bool llama_rs_share_state(uint32_t mem_size, bool rs_replay);
++
+ class llama_memory_recurrent : public llama_memory_i {
+ public:
+     llama_memory_recurrent(
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -260,7 +260,11 @@
+ 
+     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+ 
+-    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
++    // the sequences share one state row: they replayed the same tokens (keep), or there is only one sequence
++    const bool    share = llama_rs_share_state(mctx_cur->get_size(), cparams.rs_replay);
++    const int64_t n_dst = share ? 1 : n_seqs;
++
++    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_dst, ssm_states_all->nb[1], share ? 0 : kv_head*row_size);
+ 
+     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+     const auto store_inputs = [&]() {
+@@ -289,7 +293,7 @@
+     cb(output, "attn_output", il);
+ 
+     // keep: the state after the replay, else the final state
+-    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
++    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_dst,
+             ggml_row_size(result->type, hparams.n_embd_s()),
+             ggml_row_size(result->type, S_v*H_v*n_tokens*n_seqs));
+     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <cmath>
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
+@@ -457,7 +459,15 @@
+ 
+     ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+ 
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++    ggml_tensor * state;
++    if (llama_rs_share_state(mctx_cur->get_size(), cparams.rs_replay)) {
++        state = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), 1, ssm_states_all->nb[1], 0);
++        if (n_seqs > 1) {
++            state = ggml_repeat_4d(ctx0, state, hparams.n_embd_s(), n_seqs, 1, 1);
++        }
++    } else {
++        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++    }
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+@@ -710,7 +720,18 @@
+     }
+     // the logits stay F32: with d2t the LM head result is scattered before build_out_f32 sees it
+     ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+-    cur = build_lora_mm(head_w, cur);
++    // draft-only shortlist: BPE ids are roughly ordered by frequency, so the first K rows of the LM head cover most text
++    // the target verifies every token with the full head, so this only affects the acceptance rate
++    static const int64_t head_k = []() { const char * e = getenv("LLAMA_MTP_HEAD_K"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
++    const bool shortlist = head_k > 0 && !model.d2t && head_k < head_w->ne[1];
++    if (shortlist) {
++        const int64_t n_full = head_w->ne[1];
++        cur = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, head_w, head_w->ne[0], head_k, head_w->nb[1], 0), cur);
++        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_full - head_k, cur->ne[1]), -INFINITY);
++        cur = ggml_concat(ctx0, cur, rest, 0);
++    } else {
++        cur = build_lora_mm(head_w, cur);
++    }
+     cb(cur, "result_output", -1);
+ 
+     if (model.d2t) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -498,6 +498,13 @@
+ 
+     llama_token sampled; // in speculative mode, this is the last accepted token
+ 
++    // backup branch, see common_speculative_fork_threshold
++    llama_seq_id         fork_seq   = -1;
++    llama_tokens         fork_draft;
++    int32_t              fork_depth = -1;
++    std::vector<int32_t> fork_i_batch;
++    int64_t              n_fork = 0, n_fork_hit = 0, n_fork_tok = 0;
++
+     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
+     // corresponding to one token position (size = n_embd)
+     // for realtime transcription, these are the rows from the last audio stream step (size = n_rows * n_embd)
+@@ -939,6 +946,9 @@
+         }
+ 
+         common_speculative_print_stats(spec);
++        if (n_fork > 0) {
++            SLT_INF(*this, "backup branch: used in %lld passes, won %lld, extra tokens %lld\n", (long long) n_fork, (long long) n_fork_hit, (long long) n_fork_tok);
++        }
+     }
+ 
+     json to_json(bool only_metrics = false) const {
+@@ -1637,7 +1647,7 @@
+         // try speculative decoding
+         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+             try {
+-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
++                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel*(common_speculative_fork_threshold() > 0.0f ? 2 : 1)));
+             } catch (const std::exception & e) {
+                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
+                 if (params_base.speculative.has_synth()) {
+@@ -4269,6 +4279,17 @@
+                             /* .seed     = */ slot.task->params.sampling.seed,
+                         };
+ 
++                        slot.fork_draft.clear();
++                        slot.fork_i_batch.clear();
++                        slot.fork_depth = -1;
++                        if (common_speculative_fork_threshold() > 0.0f) {
++                            slot.fork_seq = params_base.n_parallel + slot.id;
++                            auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
++                            dp.fork_seq    = slot.fork_seq;
++                            dp.fork_result = &slot.fork_draft;
++                            dp.fork_depth  = &slot.fork_depth;
++                        }
++
+                         drafting.push_back(&slot);
+                     }
+                 }
+@@ -4297,6 +4318,10 @@
+                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                 }
+ 
++                if (slot.fork_seq >= 0) {
++                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.fork_seq, -1, -1); // also unshares the cells of the slot
++                }
++
+                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                 }
+@@ -4332,7 +4357,26 @@
+ 
+         // update the batch with the sampled/drafted tokens
+         iterate(generating, [&](server_slot & slot) {
++            const llama_pos fork_pos0 = slot.prompt.tokens.pos_next();
++
+             slot.handle_last_sampled_token(batch);
++
++            // the branch repeats the shared prefix, equal lengths keep both sequences in one ubatch
++            if (slot.fork_depth >= 0 && !slot.spec_draft.empty() && slot.fork_draft.size() == slot.spec_draft.size() && !slot.spec_is_replay) {
++                slot.mem.seq_cp(slot.id, slot.fork_seq, -1, -1);
++                std::vector<uint8_t> st;
++                if (common_speculative_get_state(spec.get(), slot.id, st)) {
++                    common_speculative_set_state(spec.get(), slot.fork_seq, st);
++                }
++                slot.fork_i_batch.push_back(batch.size());
++                bool ok = batch.add(slot.fork_seq, slot.sampled, fork_pos0, true, false);
++                for (size_t i = 0; i < slot.fork_draft.size(); ++i) {
++                    slot.fork_i_batch.push_back(batch.size());
++                    ok &= batch.add(slot.fork_seq, slot.fork_draft[i], fork_pos0 + 1 + (llama_pos) i, true, false);
++                }
++                GGML_ASSERT(ok);
++                slot.n_fork++;
++            }
+         });
+ 
+         // process in chunks of params.n_batch
+@@ -5423,6 +5467,21 @@
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
++                // the target drew the runner-up token: go on with the logits of the branch
++                bool fork_won = false;
++                if (!slot.fork_i_batch.empty()) {
++                    const size_t m = accepted.size() - 1;
++                    if ((int32_t) m == slot.fork_depth && m < n_draft && accepted.back() == slot.fork_draft[m] && !llama_vocab_is_eog(vocab, accepted.back())) {
++                        const llama_tokens     rest(slot.fork_draft.begin() + m + 1, slot.fork_draft.end());
++                        const std::vector<int> idxs(slot.fork_i_batch.begin() + m + 1, slot.fork_i_batch.end());
++                        const auto more = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, idxs, rest);
++                        accepted.insert(accepted.end(), more.begin(), more.end());
++                        fork_won = true;
++                        slot.n_fork_hit++;
++                        slot.n_fork_tok += more.size();
++                    }
++                }
++
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+@@ -5464,7 +5523,23 @@
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
+-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                if (fork_won) {
++                    const llama_pos p1 = slot.prompt.tokens.pos_next() - (llama_pos) n_rollback;
++                    common_speculative_accept(spec.get(), slot.fork_seq, accepted.size() - 1);
++                    std::vector<uint8_t> st;
++                    GGML_ASSERT(common_speculative_get_state(spec.get(), slot.fork_seq, st));
++                    common_speculative_set_state(spec.get(), slot.id, st);
++                    // the branch becomes the sequence of the slot: roll it back while it is not shared, then move it
++                    slot.mem.seq_rm(slot.fork_seq, p1, -1);
++                    slot.mem.seq_rm(slot.id, -1, -1);
++                    slot.mem.seq_cp(slot.fork_seq, slot.id, -1, -1);
++                } else {
++                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                }
++                if (!slot.fork_i_batch.empty()) {
++                    slot.mem.seq_rm(slot.fork_seq, -1, -1);
++                    slot.fork_i_batch.clear();
++                }
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
