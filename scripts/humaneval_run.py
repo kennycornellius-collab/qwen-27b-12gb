@@ -29,4 +29,4 @@ for n in sys.argv[1:]:
     with ThreadPoolExecutor(5) as p: res[n]=dict(p.map(one,rows))
     ok=sum(v=='pass' for v in res[n].values()); t=sum(r['n'] for r in rows); ms=sum(r['ms'] for r in rows)
     print(f"{n}: {ok}/{len(rows)} = {100*ok/len(rows):.1f}%  {t/ms*1000:.1f} t/s, cut off {sum(r['finish']!='stop' for r in rows)}"); print('   fails:',{k.split('/')[1]:v for k,v in res[n].items() if v!='pass'})
-json.dump(res,open(R+'results/humaneval_scores.json','w'),indent=1)
+json.dump(res,open(R+os.environ.get('SCORES','results/humaneval_scores.json'),'w'),indent=1)

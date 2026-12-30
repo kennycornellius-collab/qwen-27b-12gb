@@ -29,7 +29,30 @@ Quality of the same files:
 
 The HumanEval scores are too close to rank the models: one run each, and even the gap between Q3 and Q4 could be chance (p = 0.13). The mixes sit between a Q3 and a Q4 in size; they are not true Q4s.
 
-All measurements, including what did not work, are in [REPORT.md](REPORT.md).
+All 27B measurements, including what did not work, are in [REPORT.md](REPORT.md).
+
+## Does it work on other models?
+
+Partly. The patches were tested unchanged on Qwen3.5 4B and 9B, Llama 3.1 8B and Gemma 4 12B. Only the settings were retuned.
+
+| Part | Other models |
+|---|---|
+| Overlapped streaming | **Yes, when the model does not fit in VRAM:** +38% on Gemma 4 12B Q8, +19% on Qwen3.5 9B BF16 |
+| Cheaper drafting head | **Only the Qwen3.5 family:** +11-18% on the models that fit. No Llama or Gemma support |
+| Mixing quants by decode time | Not tested on another model |
+
+Tokens per second for the two models that do not fit:
+
+| Setup | Gemma 4 12B Q8 (12.7 GB) | Qwen3.5 9B BF16 (18.4 GB) |
+|---|---|---|
+| Standard llama.cpp | 11.1 | 6.3 |
+| Drafting + plain streaming (no patch) | 21.1 | 9.6 |
+| **+ overlapped streaming patch** | **29.2** | **11.4** |
+| Best setup | **38.3** | **11.9** |
+
+**Is the 27B Turbo Mix better than Gemma 4 12B Q8?** Not on these tests, though it is faster (47.2 vs. 38.3 t/s). Gemma solved more contest programming problems (73 vs. 63 of 100), and they tied on multiple choice (103 vs. 104 of 140) and HumanEval (159 vs. 158 of 164). Thinking was off, and the 27B here is both heavily compressed and abliterated, so this says little about the original Qwen3.8 27B.
+
+Details: [REPORT_OTHER_MODELS.md](REPORT_OTHER_MODELS.md). To try your own model, add it to the list in `scripts/xmodel.py`.
 
 ## How it works
 
@@ -45,7 +68,7 @@ All measurements, including what did not work, are in [REPORT.md](REPORT.md).
 | `common/speculative.cpp` and others in the patch | Backup-branch drafting (`LLAMA_SPEC_FORK`): works, but did not pay off, so it is off |
 | `scripts/mixq.py`, `scripts/optmix.py` | Build the Fast Mix and the Turbo Mix |
 | `tools/fmt_time.cpp`, `results/fmt_time.csv` | GPU time of each quant format |
-| `results/` | Raw benchmark data and all HumanEval answers |
+| `results/` | Raw benchmark data and all test answers |
 
 ## Setup
 
@@ -107,8 +130,8 @@ Double-click `Start Turbo.bat`, `Start Fast.bat`, `Start Q4.bat` or `Start Q3.ba
 
 ## Limits
 
-- Tested on one PC (RTX 3060 12 GB, PCIe 4.0 x16, Ryzen 5 5600, 16 GB RAM) with one model.
-- The streaming amounts are tuned for 12 GB cards. The launcher adapts to other apps using VRAM, not to other card sizes.
+- Tested on one PC (RTX 3060 12 GB, PCIe 4.0 x16, Ryzen 5 5600, 16 GB RAM).
+- The launchers are only for the 27B, and their streaming amounts are tuned for 12 GB cards. The launcher adapts to other apps using VRAM, not to other card sizes.
 - The patch only fits llama.cpp b13758.
 - Speed depends on the text: code drafts well, creative writing gains least.
 
@@ -118,4 +141,4 @@ Double-click `Start Turbo.bat`, `Start Fast.bat`, `Start Q4.bat` or `Start Q3.ba
 
 ## Credits
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT, licence in `patches/`), Qwen for the model, [huihui-ai](https://huggingface.co/huihui-ai) for the quants the mixes are built from, and OpenAI for HumanEval. The code here is under the [MIT licence](LICENSE).
+[llama.cpp](https://github.com/ggml-org/llama.cpp) by the ggml authors (MIT, licence in `patches/`), Qwen for the model, [huihui-ai](https://huggingface.co/huihui-ai) for the quants the mixes are built from, OpenAI for HumanEval, and the authors of LiveCodeBench and MMLU-Pro. The code here is under the [MIT licence](LICENSE).
